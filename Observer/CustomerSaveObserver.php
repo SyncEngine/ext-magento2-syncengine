@@ -12,6 +12,14 @@ use SyncEngine\Connector\Service\MagentoRestPayloadService;
 
 class CustomerSaveObserver implements ObserverInterface
 {
+    /**
+     * Customers created in this request. Account creation saves the customer a second time
+     * (reset password token), which must not be sent as an update: skip that one save.
+     *
+     * @var array<int, bool>
+     */
+    private array $createdIds = [];
+
     public function __construct(
         private readonly MagentoPlatformService $platformService,
         private readonly MagentoRestPayloadService $payloadService,
@@ -37,6 +45,12 @@ class CustomerSaveObserver implements ObserverInterface
         }
 
         $isNew = !$event->getOrigCustomerDataObject();
+        if ($isNew) {
+            $this->createdIds[$id] = true;
+        } elseif (isset($this->createdIds[$id])) {
+            unset($this->createdIds[$id]);
+            return;
+        }
         $trigger = $isNew ? MagentoPlatformService::TRIGGER_NEW_CUSTOMER : MagentoPlatformService::TRIGGER_UPDATED_CUSTOMER;
 
         $payload = [
