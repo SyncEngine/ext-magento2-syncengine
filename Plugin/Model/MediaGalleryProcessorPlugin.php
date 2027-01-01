@@ -204,12 +204,11 @@ class MediaGalleryProcessorPlugin extends MediaGalleryProcessor
      */
     public function fetchProductImageContent( $entry ): ?string
     {
+        $existingBase64image = null;
         $existingEntryContent = $entry->getContent();
 
         if ( $existingEntryContent instanceof ImageContentInterface ) {
             $existingBase64image = $existingEntryContent->getBase64EncodedData();
-        } elseif ( is_scalar( $existingEntryContent ) ) {
-            throw new InputException( __( 'SyncEngine: Existing content: ' . substr( (string) $existingEntryContent, 0, 20 ) ) );
         }
 
         if ( empty( $existingBase64image ) ) {
@@ -219,11 +218,8 @@ class MediaGalleryProcessorPlugin extends MediaGalleryProcessor
             }
         }
 
-        if ( empty( $existingBase64image ) ) {
-            throw new InputException(  __( 'SyncEngine: Could not load existing image content: ID:' . $entry->getId() . ' | FILE:'. $entry->getFile() ) );
-        }
-
-        return $existingBase64image;
+        // Not loadable (e.g. file missing on disk): cannot compare, so treat it as a different image.
+        return $existingBase64image ?: null;
     }
 
     public function aroundProcessMediaGallery(
