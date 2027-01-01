@@ -198,28 +198,68 @@ class MediaGalleryProcessorPlugin extends MediaGalleryProcessor
     }
 
     /**
-     * @throws \Exception
+     * Size and SHA-256 hash of base64 image data, or null when the data is not valid base64.
+     *
+     * @return array{size: int, hash: string}|null
+     */
+    public function getImageDataFingerprint( string $base64image ): ?array
+    {
+        $raw = base64_decode( $base64image, true );
+        if ( false === $raw || '' === $raw ) {
+            return null;
+        }
+
+        return [ 'size' => strlen( $raw ), 'hash' => hash( 'sha256', $raw ) ];
+    }
+
+    /**
+     * Fingerprint of an existing gallery entry. For a file on disk only its size is read here,
+     * the file is hashed by imageFingerprintsMatch() when the sizes are equal.
+     * Returns null when the image cannot be loaded (e.g. file missing on disk): it never matches.
      *
      * @param ProductAttributeMediaGalleryEntryInterface $entry
+     *
+     * @return array{size: int, hash: ?string, path?: string}|null
      */
-    public function fetchProductImageContent( $entry ): ?string
+    public function fetchProductImageFingerprint( $entry ): ?array
     {
-        $existingBase64image = null;
         $existingEntryContent = $entry->getContent();
 
-        if ( $existingEntryContent instanceof ImageContentInterface ) {
-            $existingBase64image = $existingEntryContent->getBase64EncodedData();
+        if ( $existingEntryContent instanceof ImageContentInterface && $existingEntryContent->getBase64EncodedData() ) {
+            return $this->getImageDataFingerprint( (string) $existingEntryContent->getBase64EncodedData() );
         }
 
-        if ( empty( $existingBase64image ) ) {
-            $path = $this->_getProductMediaPath( $entry->getFile() );
-            if ( file_exists( $path ) ) {
-                $existingBase64image = base64_encode( file_get_contents( $path ) );
-            }
+        if ( ! $entry->getFile() ) {
+            return null;
         }
 
-        // Not loadable (e.g. file missing on disk): cannot compare, so treat it as a different image.
-        return $existingBase64image ?: null;
+        $path = $this->_getProductMediaPath( $entry->getFile() );
+        $size = is_file( $path ) && is_readable( $path ) ? @filesize( $path ) : false;
+
+        if ( ! $size ) {
+            return null;
+        }
+
+        return [ 'size' => $size, 'hash' => null, 'path' => $path ];
+    }
+
+    /**
+     * Compares sizes first and only hashes the existing file when they are equal (the hash is kept in $existing).
+     *
+     * @param array{size: int, hash: string}                 $input
+     * @param array{size: int, hash: ?string, path?: string} $existing
+     */
+    public function imageFingerprintsMatch( array $input, array &$existing ): bool
+    {
+        if ( $input['size'] !== $existing['size'] ) {
+            return false;
+        }
+
+        if ( null === $existing['hash'] ) {
+            $existing['hash'] = (string) @hash_file( 'sha256', $existing['path'] ?? '' );
+        }
+
+        return '' !== $existing['hash'] && hash_equals( $existing['hash'], $input['hash'] );
     }
 
     public function aroundProcessMediaGallery(
@@ -262,7 +302,7 @@ class MediaGalleryProcessorPlugin extends MediaGalleryProcessor
 
                 $updatesById = [];
                 $existingById = [];
-                $existingBase64images = [];
+                $existingFingerprints = [];
 
                 foreach ( $mediaGalleryEntries as $inputIndex => $mediaGalleryEntry ) {
                     if ( isset( $mediaGalleryEntry[ 'value_id' ] ) ) {
@@ -274,27 +314,21 @@ class MediaGalleryProcessorPlugin extends MediaGalleryProcessor
                     $existingById[ $existingMediaGalleryItem->getId() ] = $existingMediaGalleryItem;
                 }
 
-                $getExistingImageContent = function( $id = null ) use ( &$existingById, &$existingBase64images ) {
-                    if ( ! empty( $existingBase64images[ $id ] ) ) {
-                        return $existingBase64images[ $id ];
+                $imageContentExists = function( $content, $id = null ) use ( &$existingById, &$existingFingerprints ) {
+                    $input = $this->getImageDataFingerprint( (string) $content );
+                    if ( null === $input ) {
+                        return false;
                     }
-                    if ( empty( $existingById[ $id ] ) ) {
-                        return null;
-                    }
-                    $existingBase64images[ $id ] = $this->fetchProductImageContent( $existingById[ $id ] );
-                    return $existingBase64images[ $id ];
-                };
 
-                $imageContentExists = function( $content, $id = null ) use ( &$existingById, &$existingBase64images, $getExistingImageContent ) {
-                    if ( $id ) {
-                        return $content === $getExistingImageContent( $id ) ? $id : false;
-                    }
-                    foreach ( $existingById as $id => $existingImage ) {
-                        if ( empty( $existingBase64images[ $id ] ) ) {
-                            $getExistingImageContent( $id );
+                    foreach ( $id ? [ $id ] : array_keys( $existingById ) as $existingId ) {
+                        if ( empty( $existingById[ $existingId ] ) ) {
+                            continue;
                         }
-                        if ( $content === $existingBase64images[ $id ] ?? null ) {
-                            return $id;
+                        if ( ! array_key_exists( $existingId, $existingFingerprints ) ) {
+                            $existingFingerprints[ $existingId ] = $this->fetchProductImageFingerprint( $existingById[ $existingId ] );
+                        }
+                        if ( null !== $existingFingerprints[ $existingId ] && $this->imageFingerprintsMatch( $input, $existingFingerprints[ $existingId ] ) ) {
+                            return $existingId;
                         }
                     }
                     return false;
@@ -349,7 +383,7 @@ class MediaGalleryProcessorPlugin extends MediaGalleryProcessor
                     }
                 }
 
-                $debug[] = 'Total existing content: ' . count( $existingBase64images );
+                $debug[] = 'Total existing content: ' . count( $existingFingerprints );
 
             } else {
                 $debug[] = 'Empty existing: ';

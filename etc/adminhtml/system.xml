@@ -51,7 +51,7 @@
                 <label>Media Gallery API</label>
                 <field id="skip_unchanged" translate="label comment" type="select" sortOrder="10" showInDefault="1" showInWebsite="0" showInStore="0">
                     <label>Skip existing.</label>
-                    <comment>Prevent duplicate images: This will compare with the existing base64 contents and will keep the existing image if it is the same.</comment>
+                    <comment>Prevent duplicate images: This will compare the image data with the existing images (size and SHA-256 hash) and will keep the existing image if it is the same.</comment>
                     <source_model>Magento\Config\Model\Config\Source\Yesno</source_model>
                 </field>
                 <field id="pass_url" translate="label comment" type="select" sortOrder="10" showInDefault="1" showInWebsite="0" showInStore="0">
