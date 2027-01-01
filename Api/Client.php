@@ -12,6 +12,10 @@ class Client
 {
     private const CACHE_STATUS = 'syncengine_api_status';
     private const CACHE_ENDPOINTS = 'syncengine_api_endpoints';
+    // Requests run inside shop saves (checkout, admin, REST): never wait long for SyncEngine.
+    private const TIMEOUT = 10;
+    private const DISPATCH_TIMEOUT = 3;
+    private const CONNECT_TIMEOUT = 3;
     private const LOCAL_DEV_HOSTS = [
         'localhost',
         '127.0.0.1',
@@ -181,6 +185,7 @@ class Client
                 'POST',
                 [
                     'version' => false,
+                    'timeout' => self::DISPATCH_TIMEOUT,
                     'body' => $this->serializer->serialize($payload),
                     'headers' => ['Content-Type' => 'application/json'],
                 ]
@@ -215,6 +220,9 @@ class Client
         if ($headers !== []) {
             $this->curl->setHeaders($headers);
         }
+
+        $this->curl->setTimeout((int)($options['timeout'] ?? self::TIMEOUT));
+        $this->curl->setOption(CURLOPT_CONNECTTIMEOUT, self::CONNECT_TIMEOUT);
 
         $host = (string) (parse_url($this->host, PHP_URL_HOST) ?? '');
         $isLocalDevHost = $this->isLocalDevHost($host);
