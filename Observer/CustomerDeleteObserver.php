@@ -35,6 +35,11 @@ class CustomerDeleteObserver implements ObserverInterface
             return;
         }
 
+        // customer_delete_after passes the customer model: send its data object (REST shape).
+        if (method_exists($customer, 'getDataModel')) {
+            $customer = $customer->getDataModel();
+        }
+
         $payload = [
             'id' => $id,
             'event' => 'magento_deleted_customer',
@@ -42,6 +47,6 @@ class CustomerDeleteObserver implements ObserverInterface
             'request' => ['id' => $id],
         ];
 
-        $this->platformService->triggerEndpoints(MagentoPlatformService::TRIGGER_DELETED_CUSTOMER, $payload, ['event' => 'customer_delete_after_data_object']);
+        $this->platformService->triggerEndpoints(MagentoPlatformService::TRIGGER_DELETED_CUSTOMER, $payload, ['event' => 'customer_delete_after']);
     }
 }
