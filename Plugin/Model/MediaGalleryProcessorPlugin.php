@@ -45,6 +45,7 @@ use Magento\Framework\Exception\InputException;
 use Magento\Framework\Filesystem;
 use Magento\Framework\HTTP\Client\Curl;
 use SyncEngine\Connector\Helper\Data;
+use SyncEngine\Connector\Model\ImageUrlGuard;
 
 class MediaGalleryProcessorPlugin extends MediaGalleryProcessor
 {
@@ -116,12 +117,14 @@ class MediaGalleryProcessorPlugin extends MediaGalleryProcessor
             return null;
         }
 
-        $resolve = $this->getPublicUrlResolve( (string) $url );
-        if ( null === $resolve ) {
-            throw new InputException( __( 'SyncEngine: URL not allowed: ' . $url ) );
+        try {
+            $resolve = $this->objectManager->get( ImageUrlGuard::class )->getResolveEntries( (string) $url );
+        } catch ( \DomainException $e ) {
+            throw new InputException( __( 'SyncEngine: ' . $e->getMessage() . ': ' . $url ) );
         }
 
         $maxBytes = $this->syncengineData->getMediaGalleryApiUrlMaxBytes();
+        $tooLarge = false;
 
         /** @var Curl $curl */
         $curl = $this->objectManager->create(Curl::class);
@@ -129,17 +132,29 @@ class MediaGalleryProcessorPlugin extends MediaGalleryProcessor
         $curl->setOption( CURLOPT_CONNECTTIMEOUT, $this->syncengineData->getMediaGalleryApiUrlConnectTimeout() );
         $curl->setOption( CURLOPT_FOLLOWLOCATION, false );
         $curl->setOption( CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS );
-        // Connect to the checked IP only, so DNS cannot point the request elsewhere afterwards.
-        $curl->setOption( CURLOPT_RESOLVE, [ $resolve ] );
-        $curl->setOption( CURLOPT_MAXFILESIZE, $maxBytes );
+        // No proxy, also not from http_proxy/HTTPS_PROXY env vars: a proxy would resolve the host itself.
+        $curl->setOption( CURLOPT_PROXY, '' );
+        if ( $resolve ) {
+            // Connect to the checked IPs only, so DNS cannot point the request elsewhere afterwards.
+            $curl->setOption( CURLOPT_RESOLVE, $resolve );
+        }
         $curl->setOption( CURLOPT_NOPROGRESS, false );
-        $curl->setOption( CURLOPT_XFERINFOFUNCTION, static function ( $ch, $total, $downloaded ) use ( $maxBytes ) {
-            return $downloaded > $maxBytes ? 1 : 0;
+        $curl->setOption( CURLOPT_XFERINFOFUNCTION, static function ( $ch, $total, $downloaded ) use ( $maxBytes, &$tooLarge ) {
+            // $total is the Content-Length when the server sends one, so oversized files stop before the body.
+            if ( $total > $maxBytes || $downloaded > $maxBytes ) {
+                $tooLarge = true;
+                return 1;
+            }
+            return 0;
         } );
 
         try {
             $curl->get( $url );
         } catch ( \Exception $e ) {
+            if ( $tooLarge ) {
+                $maxMb = (int) round( $maxBytes / 1024 / 1024 );
+                throw new InputException( __( 'SyncEngine: File too large (max ' . $maxMb . ' MB): ' . $url ) );
+            }
             throw new InputException( __( 'SyncEngine: Could not fetch URL: ' . $url ) );
         }
 
@@ -147,8 +162,7 @@ class MediaGalleryProcessorPlugin extends MediaGalleryProcessor
             throw new InputException( __( 'SyncEngine: URL not found: STATUS:' . $curl->getStatus() . ' | URL: ' . $url ) );
         }
 
-        $headers  = $curl->getHeaders();
-        $mimeType = (string) ( $headers['Content-Type'] ?? $headers['content-type'] ?? $headers['Content_Type'] ?? $headers['content_type'] ?? '' );
+        $mimeType = $this->getContentType( $curl->getHeaders() );
 
         if ( ! str_starts_with( $mimeType, 'image/' ) ) {
             throw new InputException( __( 'SyncEngine: URL not a file: ' . $url ) );
@@ -161,50 +175,17 @@ class MediaGalleryProcessorPlugin extends MediaGalleryProcessor
     }
 
     /**
-     * Returns a CURLOPT_RESOLVE entry (host:port:ip) when the URL is http(s) and its host only resolves
-     * to public IP addresses, or null otherwise (loopback, private, link-local and reserved ranges).
+     * Header names are case-insensitive (Content-Type, Content-type, CONTENT-TYPE).
      */
-    private function getPublicUrlResolve( string $url ): ?string
+    private function getContentType( array $headers ): string
     {
-        $parts  = parse_url( $url );
-        $scheme = strtolower( (string) ( $parts['scheme'] ?? '' ) );
-        $host   = (string) ( $parts['host'] ?? '' );
-
-        if ( ! in_array( $scheme, [ 'http', 'https' ], true ) || '' === $host || isset( $parts['user'] ) ) {
-            return null;
-        }
-
-        $host = trim( $host, '[]' );
-        $port = (int) ( $parts['port'] ?? ( 'https' === $scheme ? 443 : 80 ) );
-
-        if ( filter_var( $host, FILTER_VALIDATE_IP ) ) {
-            $ips = [ $host ];
-        } else {
-            $ips = [];
-            foreach ( (array) @dns_get_record( $host, DNS_A | DNS_AAAA ) as $record ) {
-                $ips[] = $record['ip'] ?? $record['ipv6'] ?? null;
-            }
-            $ips = array_values( array_filter( $ips ) );
-        }
-
-        if ( ! $ips ) {
-            return null;
-        }
-
-        $flags = defined( 'FILTER_FLAG_GLOBAL_RANGE' )
-            ? FILTER_FLAG_GLOBAL_RANGE
-            : FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE;
-
-        foreach ( $ips as $ip ) {
-            if ( ! filter_var( $ip, FILTER_VALIDATE_IP, $flags ) ) {
-                return null;
+        foreach ( $headers as $name => $value ) {
+            if ( 'content-type' === strtolower( str_replace( '_', '-', (string) $name ) ) ) {
+                $value = is_array( $value ) ? (string) end( $value ) : (string) $value;
+                return strtolower( trim( explode( ';', $value )[0] ) );
             }
         }
-
-        // Prefer IPv4, not every server has IPv6 connectivity.
-        usort( $ips, static fn ( $a, $b ) => str_contains( $a, ':' ) <=> str_contains( $b, ':' ) );
-        $ip = str_contains( $ips[0], ':' ) ? '[' . $ips[0] . ']' : $ips[0];
-        return $host . ':' . $port . ':' . $ip;
+        return '';
     }
 
     /**
@@ -219,11 +200,24 @@ class MediaGalleryProcessorPlugin extends MediaGalleryProcessor
         }
 
         // Only files inside the configured import directory (symlinks and ../ resolved).
-        $base = realpath( $this->syncengineData->getMediaGalleryApiBasePath() );
-        $file = $base ? realpath( $base . '/' . ltrim( (string) $path, '/' ) ) : false;
+        $base     = realpath( $this->syncengineData->getMediaGalleryApiBasePath() );
+        $relative = ltrim( (string) $path, '/' );
 
-        if ( ! $file || ! str_starts_with( $file, $base . DIRECTORY_SEPARATOR ) || ! is_file( $file ) ) {
+        // Checked on the given path first, so nothing outside the directory is looked up.
+        if ( ! $base ) {
+            throw new InputException( __( 'SyncEngine: Import directory does not exist' ) );
+        }
+        if ( $this->escapesDirectory( $relative ) ) {
+            throw new InputException( __( 'SyncEngine: File is outside the import directory: ' . $path ) );
+        }
+
+        $file = realpath( $base . '/' . $relative );
+        if ( ! $file || ! is_file( $file ) ) {
             throw new InputException( __( 'SyncEngine: File does not exist: ' . $path ) );
+        }
+        if ( ! str_starts_with( $file, $base . DIRECTORY_SEPARATOR ) ) {
+            // A symlink inside the import directory that points elsewhere.
+            throw new InputException( __( 'SyncEngine: File is outside the import directory: ' . $path ) );
         }
 
         $mimeType = (string) mime_content_type( $file );
@@ -239,6 +233,25 @@ class MediaGalleryProcessorPlugin extends MediaGalleryProcessor
         }
 
         return $this->_createImageContent()->setType( $mimeType )->setName( $name )->setBase64EncodedData( $image );
+    }
+
+    /**
+     * True when the relative path climbs above its starting directory with "..".
+     */
+    private function escapesDirectory( string $relative ): bool
+    {
+        $depth = 0;
+        foreach ( preg_split( '#[/\\\\]+#', $relative ) as $segment ) {
+            if ( '..' === $segment ) {
+                $depth--;
+            } elseif ( '' !== $segment && '.' !== $segment ) {
+                $depth++;
+            }
+            if ( $depth < 0 ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
