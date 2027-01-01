@@ -48,10 +48,6 @@ use SyncEngine\Connector\Helper\Data;
 
 class MediaGalleryProcessorPlugin extends MediaGalleryProcessor
 {
-    private const URL_TIMEOUT = 30;
-    private const URL_CONNECT_TIMEOUT = 5;
-    private const URL_MAX_BYTES = 20 * 1024 * 1024;
-
     private Data $syncengineData;
     private ObjectManager $objectManager;
     private ConfigInterface $mediaConfig;
@@ -125,18 +121,20 @@ class MediaGalleryProcessorPlugin extends MediaGalleryProcessor
             throw new InputException( __( 'SyncEngine: URL not allowed: ' . $url ) );
         }
 
+        $maxBytes = $this->syncengineData->getMediaGalleryApiUrlMaxBytes();
+
         /** @var Curl $curl */
         $curl = $this->objectManager->create(Curl::class);
-        $curl->setTimeout( self::URL_TIMEOUT );
-        $curl->setOption( CURLOPT_CONNECTTIMEOUT, self::URL_CONNECT_TIMEOUT );
+        $curl->setTimeout( $this->syncengineData->getMediaGalleryApiUrlTimeout() );
+        $curl->setOption( CURLOPT_CONNECTTIMEOUT, $this->syncengineData->getMediaGalleryApiUrlConnectTimeout() );
         $curl->setOption( CURLOPT_FOLLOWLOCATION, false );
         $curl->setOption( CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS );
         // Connect to the checked IP only, so DNS cannot point the request elsewhere afterwards.
         $curl->setOption( CURLOPT_RESOLVE, [ $resolve ] );
-        $curl->setOption( CURLOPT_MAXFILESIZE, self::URL_MAX_BYTES );
+        $curl->setOption( CURLOPT_MAXFILESIZE, $maxBytes );
         $curl->setOption( CURLOPT_NOPROGRESS, false );
-        $curl->setOption( CURLOPT_XFERINFOFUNCTION, static function ( $ch, $total, $downloaded ) {
-            return $downloaded > self::URL_MAX_BYTES ? 1 : 0;
+        $curl->setOption( CURLOPT_XFERINFOFUNCTION, static function ( $ch, $total, $downloaded ) use ( $maxBytes ) {
+            return $downloaded > $maxBytes ? 1 : 0;
         } );
 
         try {

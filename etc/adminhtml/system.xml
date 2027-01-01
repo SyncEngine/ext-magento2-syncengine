@@ -68,6 +68,30 @@
                     <label>Image base path</label>
                     <comment>The base path for relative image paths passed to the Media Gallery API. Default: "/pub/media/import"</comment>
                 </field>
+                <field id="url_timeout" translate="label comment" type="text" sortOrder="20" showInDefault="1" showInWebsite="0" showInStore="0">
+                    <label>Image URL timeout (seconds)</label>
+                    <comment>Maximum total time to download an image URL. Default: 30</comment>
+                    <validate>required-entry validate-digits validate-greater-than-zero</validate>
+                    <depends>
+                        <field id="pass_url">1</field>
+                    </depends>
+                </field>
+                <field id="url_connect_timeout" translate="label comment" type="text" sortOrder="21" showInDefault="1" showInWebsite="0" showInStore="0">
+                    <label>Image URL connect timeout (seconds)</label>
+                    <comment>Maximum time to connect to the image host. Default: 5</comment>
+                    <validate>required-entry validate-digits validate-greater-than-zero</validate>
+                    <depends>
+                        <field id="pass_url">1</field>
+                    </depends>
+                </field>
+                <field id="url_max_size" translate="label comment" type="text" sortOrder="22" showInDefault="1" showInWebsite="0" showInStore="0">
+                    <label>Image URL maximum size (MB)</label>
+                    <comment>Larger downloads are aborted. Default: 20</comment>
+                    <validate>required-entry validate-digits validate-greater-than-zero</validate>
+                    <depends>
+                        <field id="pass_url">1</field>
+                    </depends>
+                </field>
             </group>
         </section>
     </system>
