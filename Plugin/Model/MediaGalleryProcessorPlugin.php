@@ -45,6 +45,7 @@ use Magento\Framework\Exception\InputException;
 use Magento\Framework\Filesystem;
 use Magento\Framework\HTTP\Client\Curl;
 use SyncEngine\Connector\Helper\Data;
+use SyncEngine\Connector\Model\ImageUrlGuard;
 
 class MediaGalleryProcessorPlugin extends MediaGalleryProcessor
 {
@@ -116,16 +117,55 @@ class MediaGalleryProcessorPlugin extends MediaGalleryProcessor
             return null;
         }
 
+        try {
+            $resolve = $this->objectManager->get( ImageUrlGuard::class )->getResolveEntries(
+                (string) $url,
+                $this->syncengineData->getMediaGalleryApiUrlAllowedInternal()
+            );
+        } catch ( \DomainException $e ) {
+            throw new InputException( __( 'SyncEngine: ' . $e->getMessage() . ': ' . $url ) );
+        }
+
+        $maxBytes = $this->syncengineData->getMediaGalleryApiUrlMaxBytes();
+        $tooLarge = false;
+
         /** @var Curl $curl */
         $curl = $this->objectManager->create(Curl::class);
-        $curl->get( $url );
+        $curl->setTimeout( $this->syncengineData->getMediaGalleryApiUrlTimeout() );
+        $curl->setOption( CURLOPT_CONNECTTIMEOUT, $this->syncengineData->getMediaGalleryApiUrlConnectTimeout() );
+        $curl->setOption( CURLOPT_FOLLOWLOCATION, false );
+        $curl->setOption( CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS );
+        // No proxy, also not from http_proxy/HTTPS_PROXY env vars: a proxy would resolve the host itself.
+        $curl->setOption( CURLOPT_PROXY, '' );
+        if ( $resolve ) {
+            // Connect to the checked IPs only, so DNS cannot point the request elsewhere afterwards.
+            $curl->setOption( CURLOPT_RESOLVE, $resolve );
+        }
+        $curl->setOption( CURLOPT_NOPROGRESS, false );
+        $curl->setOption( CURLOPT_XFERINFOFUNCTION, static function ( $ch, $total, $downloaded ) use ( $maxBytes, &$tooLarge ) {
+            // $total is the Content-Length when the server sends one, so oversized files stop before the body.
+            if ( $total > $maxBytes || $downloaded > $maxBytes ) {
+                $tooLarge = true;
+                return 1;
+            }
+            return 0;
+        } );
+
+        try {
+            $curl->get( $url );
+        } catch ( \Exception $e ) {
+            if ( $tooLarge ) {
+                $maxMb = (int) round( $maxBytes / 1024 / 1024 );
+                throw new InputException( __( 'SyncEngine: File too large (max ' . $maxMb . ' MB): ' . $url ) );
+            }
+            throw new InputException( __( 'SyncEngine: Could not fetch URL: ' . $url ) );
+        }
 
         if ( 400 <= (int) $curl->getStatus() ) {
             throw new InputException( __( 'SyncEngine: URL not found: STATUS:' . $curl->getStatus() . ' | URL: ' . $url ) );
         }
 
-        $headers  = $curl->getHeaders();
-        $mimeType = $headers['Content-Type'] ?? $headers['content-type'] ?? $headers['Content_Type'] ?? $headers['content_type'];
+        $mimeType = $this->getContentType( $curl->getHeaders() );
 
         if ( ! str_starts_with( $mimeType, 'image/' ) ) {
             throw new InputException( __( 'SyncEngine: URL not a file: ' . $url ) );
@@ -135,6 +175,20 @@ class MediaGalleryProcessorPlugin extends MediaGalleryProcessor
         $image = base64_encode( $curl->getBody() );
 
         return $this->_createImageContent()->setType( $mimeType )->setName( $name )->setBase64EncodedData( $image );
+    }
+
+    /**
+     * Header names are case-insensitive (Content-Type, Content-type, CONTENT-TYPE).
+     */
+    private function getContentType( array $headers ): string
+    {
+        foreach ( $headers as $name => $value ) {
+            if ( 'content-type' === strtolower( str_replace( '_', '-', (string) $name ) ) ) {
+                $value = is_array( $value ) ? (string) end( $value ) : (string) $value;
+                return strtolower( trim( explode( ';', $value )[0] ) );
+            }
+        }
+        return '';
     }
 
     /**
@@ -148,31 +202,59 @@ class MediaGalleryProcessorPlugin extends MediaGalleryProcessor
             return null;
         }
 
-        $base = $this->syncengineData->getMediaGalleryApiBasePath();
-        $base = rtrim( $base, '/' ) . '/';
+        // Only files inside the configured import directory (symlinks and ../ resolved).
+        $base     = realpath( $this->syncengineData->getMediaGalleryApiBasePath() );
+        $relative = ltrim( (string) $path, '/' );
 
-        $file = $base . ltrim( $path, '/' );
-        $fs = $this->objectManager->get( Filesystem\DriverInterface::class );
-
-        if ( ! $fs->isFile( $file ) ) {
-            throw new InputException( __( 'SyncEngine: File does not exist: ' . $file ) );
+        // Checked on the given path first, so nothing outside the directory is looked up.
+        if ( ! $base ) {
+            throw new InputException( __( 'SyncEngine: Import directory does not exist' ) );
+        }
+        if ( $this->escapesDirectory( $relative ) ) {
+            throw new InputException( __( 'SyncEngine: File is outside the import directory: ' . $path ) );
         }
 
-        $message = '';
-        try {
-            $name     = $this->parseFilename( $file );
-            $image    = base64_encode( $fs->fileGetContents( $file ) );
-            $mimeType = mime_content_type( $file );
-        } catch ( InputException $e ) {
-            $message = $e->getMessage();
-            $image = null;
+        $file = realpath( $base . '/' . $relative );
+        if ( ! $file || ! is_file( $file ) ) {
+            throw new InputException( __( 'SyncEngine: File does not exist: ' . $path ) );
         }
+        if ( ! str_starts_with( $file, $base . DIRECTORY_SEPARATOR ) ) {
+            // A symlink inside the import directory that points elsewhere.
+            throw new InputException( __( 'SyncEngine: File is outside the import directory: ' . $path ) );
+        }
+
+        $mimeType = (string) mime_content_type( $file );
+        if ( ! str_starts_with( $mimeType, 'image/' ) ) {
+            throw new InputException( __( 'SyncEngine: File not an image: ' . $path ) );
+        }
+
+        $name  = $this->parseFilename( $file );
+        $image = base64_encode( (string) file_get_contents( $file ) );
 
         if ( empty( $image ) ) {
-            throw new InputException( __( 'SyncEngine: Could not parse file: ' . $file . ' | Message:' . $message ) );
+            throw new InputException( __( 'SyncEngine: Could not parse file: ' . $path ) );
         }
 
         return $this->_createImageContent()->setType( $mimeType )->setName( $name )->setBase64EncodedData( $image );
+    }
+
+    /**
+     * True when the relative path climbs above its starting directory with "..".
+     */
+    private function escapesDirectory( string $relative ): bool
+    {
+        $depth = 0;
+        foreach ( preg_split( '#[/\\\\]+#', $relative ) as $segment ) {
+            if ( '..' === $segment ) {
+                $depth--;
+            } elseif ( '' !== $segment && '.' !== $segment ) {
+                $depth++;
+            }
+            if ( $depth < 0 ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

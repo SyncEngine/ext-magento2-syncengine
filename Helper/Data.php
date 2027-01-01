@@ -30,6 +30,7 @@ namespace SyncEngine\Connector\Helper;
 use Magento\Framework\App\Helper\Context;
 use Magento\Framework\App\Helper\AbstractHelper;
 use Magento\Framework\Encryption\EncryptorInterface;
+use SyncEngine\Connector\Model\ImageUrlGuard;
 
 class Data extends AbstractHelper
 {
@@ -131,6 +132,40 @@ class Data extends AbstractHelper
     public function isMediaGalleryApiPassPathEnabled()
     {
         return $this->isEnabled() && $this->getMediaGalleryApiConfig( 'pass_path' );
+    }
+
+    public function getMediaGalleryApiUrlTimeout(): int
+    {
+        return $this->getPositiveInt( $this->getMediaGalleryApiConfig( 'url_timeout' ), 30 );
+    }
+
+    public function getMediaGalleryApiUrlConnectTimeout(): int
+    {
+        return $this->getPositiveInt( $this->getMediaGalleryApiConfig( 'url_connect_timeout' ), 5 );
+    }
+
+    /**
+     * Maximum download size in bytes (configured in MB).
+     */
+    public function getMediaGalleryApiUrlMaxBytes(): int
+    {
+        return $this->getPositiveInt( $this->getMediaGalleryApiConfig( 'url_max_size' ), 20 ) * 1024 * 1024;
+    }
+
+    /**
+     * Internal hosts, IP addresses and CIDR ranges image URLs may point to (default none).
+     *
+     * @return string[]
+     */
+    public function getMediaGalleryApiUrlAllowedInternal(): array
+    {
+        return ImageUrlGuard::splitList( (string) $this->getMediaGalleryApiConfig( 'url_allowed_internal' ) );
+    }
+
+    private function getPositiveInt( $value, int $default ): int
+    {
+        $value = (int) $value;
+        return $value > 0 ? $value : $default;
     }
 
     public function getMediaGalleryApiBasePath()
