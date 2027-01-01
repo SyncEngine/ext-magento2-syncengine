@@ -220,6 +220,23 @@ The extension enhances the product Media Gallery API endpoints to support:
 
 This is handled via the `MediaGalleryProcessorPlugin` which intercepts gallery processing during product REST API responses.
 
+Settings (Stores › Configuration › SyncEngine › Connector › Media Gallery API):
+
+| Setting | Default | Notes |
+|---|---|---|
+| Image base path | `pub/media/import` | Relative paths must stay inside this directory (no `../`, no symlinks pointing outside). |
+| Image URL timeout / connect timeout | 30 s / 5 s | |
+| Image URL maximum size | 20 MB | Larger downloads are aborted with "File too large". |
+| Allowed internal image hosts | empty | See below. |
+
+Image URLs must be `http`/`https` without credentials, and by default the host must resolve to public IP addresses only; the request is pinned to the checked addresses. Redirects are not followed and no proxy is used (also not from `http_proxy`/`HTTPS_PROXY`), so a server that can only reach the internet through such a proxy cannot fetch image URLs; send the image as base64 or use the path option then.
+
+**Allowed internal image hosts** opens up hosts on your own network (an on-premise PIM, a NAS, a Docker service such as `minio`). One entry per line:
+- a host name (`pim`, `minio.internal`): every address this name resolves to is allowed. Names that only exist in `/etc/hosts` work for these entries.
+- an IP address or CIDR range, IPv4 or IPv6 (`192.168.10.5`, `10.0.0.0/8`, `fd00::/8`).
+
+Every API user that may save products can then make Magento send GET requests to these hosts, so only list hosts that serve images. Cloud metadata addresses (`169.254.169.254` and similar) stay blocked unless the exact address is listed as an IP.
+
 ---
 
 ## Developer Integration

@@ -92,6 +92,14 @@
                         <field id="pass_url">1</field>
                     </depends>
                 </field>
+                <field id="url_allowed_internal" translate="label comment" type="textarea" sortOrder="23" showInDefault="1" showInWebsite="0" showInStore="0">
+                    <label>Allowed internal image hosts</label>
+                    <backend_model>SyncEngine\Connector\Model\Config\Backend\AllowedInternalHosts</backend_model>
+                    <comment><![CDATA[Image URLs may only point to public hosts. List internal hosts here to fetch from them too, one per line: a host name (e.g. <code>pim</code> or <code>minio.internal</code>; allows every address it resolves to), an IP address or a CIDR range, IPv4 or IPv6 (e.g. <code>10.0.0.0/8</code>, <code>fd00::/8</code>). Every API user that may save products can then make this server send GET requests to these hosts, so only list hosts that serve images. Cloud metadata addresses (e.g. 169.254.169.254) stay blocked unless listed as a single IP address. Default: empty (public hosts only).]]></comment>
+                    <depends>
+                        <field id="pass_url">1</field>
+                    </depends>
+                </field>
             </group>
         </section>
     </system>

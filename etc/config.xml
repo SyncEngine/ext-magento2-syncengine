@@ -20,6 +20,7 @@
                 <url_timeout>30</url_timeout>
                 <url_connect_timeout>5</url_connect_timeout>
                 <url_max_size>20</url_max_size>
+                <url_allowed_internal></url_allowed_internal>
             </media_gallery_api>
         </syncengine_connector>
     </default>

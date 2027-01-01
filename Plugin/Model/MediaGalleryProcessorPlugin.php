@@ -118,7 +118,10 @@ class MediaGalleryProcessorPlugin extends MediaGalleryProcessor
         }
 
         try {
-            $resolve = $this->objectManager->get( ImageUrlGuard::class )->getResolveEntries( (string) $url );
+            $resolve = $this->objectManager->get( ImageUrlGuard::class )->getResolveEntries(
+                (string) $url,
+                $this->syncengineData->getMediaGalleryApiUrlAllowedInternal()
+            );
         } catch ( \DomainException $e ) {
             throw new InputException( __( 'SyncEngine: ' . $e->getMessage() . ': ' . $url ) );
         }

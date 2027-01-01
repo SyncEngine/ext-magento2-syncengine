@@ -30,6 +30,7 @@ namespace SyncEngine\Connector\Helper;
 use Magento\Framework\App\Helper\Context;
 use Magento\Framework\App\Helper\AbstractHelper;
 use Magento\Framework\Encryption\EncryptorInterface;
+use SyncEngine\Connector\Model\ImageUrlGuard;
 
 class Data extends AbstractHelper
 {
@@ -149,6 +150,16 @@ class Data extends AbstractHelper
     public function getMediaGalleryApiUrlMaxBytes(): int
     {
         return $this->getPositiveInt( $this->getMediaGalleryApiConfig( 'url_max_size' ), 20 ) * 1024 * 1024;
+    }
+
+    /**
+     * Internal hosts, IP addresses and CIDR ranges image URLs may point to (default none).
+     *
+     * @return string[]
+     */
+    public function getMediaGalleryApiUrlAllowedInternal(): array
+    {
+        return ImageUrlGuard::splitList( (string) $this->getMediaGalleryApiConfig( 'url_allowed_internal' ) );
     }
 
     private function getPositiveInt( $value, int $default ): int

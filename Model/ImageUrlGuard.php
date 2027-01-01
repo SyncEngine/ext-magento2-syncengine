@@ -10,7 +10,8 @@ namespace SyncEngine\Connector\Model;
 
 /**
  * Checks image URLs before they are fetched: http(s) only, no credentials, and the host may only resolve to
- * public IP addresses. Returns the CURLOPT_RESOLVE entries that pin the request to the checked addresses.
+ * public IP addresses or to internal hosts/ranges the admin allowed. Returns the CURLOPT_RESOLVE entries that
+ * pin the request to the checked addresses.
  */
 class ImageUrlGuard
 {
@@ -18,8 +19,8 @@ class ImageUrlGuard
     public const DNS_FAILED  = 2;
 
     /**
-     * Ranges that are never fetched, checked on every PHP version on top of FILTER_FLAG_GLOBAL_RANGE
-     * (PHP 8.2+) or the private/reserved flags (PHP 8.1).
+     * Ranges that are never fetched unless allowed, checked on every PHP version on top of
+     * FILTER_FLAG_GLOBAL_RANGE (PHP 8.2+) or the private/reserved flags (PHP 8.1).
      */
     private const BLOCKED_RANGES = [
         '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12',
@@ -30,7 +31,15 @@ class ImageUrlGuard
     ];
 
     /**
-     * IPv6 ranges that carry an IPv4 address: [range, offset of the IPv4 bytes]. The embedded address is checked too.
+     * Cloud metadata services (AWS, GCP, Azure, OpenStack, ECS, Alibaba, Oracle). Only reachable when the
+     * exact address is in the allow list, a host name or range entry does not open them.
+     */
+    private const METADATA_IPS = [
+        '169.254.169.254', '169.254.170.2', '100.100.100.200', '192.0.0.192', '168.63.129.16', 'fd00:ec2::254',
+    ];
+
+    /**
+     * IPv6 ranges that carry an IPv4 address: [range, offset of the IPv4 bytes]. The embedded address is checked.
      */
     private const EMBEDDED_IPV4 = [
         [ '::ffff:0:0/96', 12 ], // IPv4-mapped.
@@ -39,11 +48,32 @@ class ImageUrlGuard
     ];
 
     /**
+     * Splits the allow list setting (one entry per line, commas and spaces also separate, # starts a comment).
+     *
+     * @return string[]
+     */
+    public static function splitList( string $value ): array
+    {
+        $value = (string) preg_replace( '/#.*$/m', '', $value );
+        return array_values( array_filter( preg_split( '/[\s,]+/', $value ), 'strlen' ) );
+    }
+
+    /**
+     * Returns null for a valid entry (host name, IP address or CIDR range), or the reason it is invalid.
+     */
+    public static function validateEntry( string $entry ): ?string
+    {
+        return null === self::parseEntry( $entry ) ? 'not a host name, IP address or CIDR range' : null;
+    }
+
+    /**
+     * @param string[] $allowed Allow list entries: host names, IP addresses or CIDR ranges of internal hosts.
+     *
      * @return string[] CURLOPT_RESOLVE entries (empty when the host is an IP literal, nothing to resolve then).
      *
      * @throws \DomainException With code NOT_ALLOWED or DNS_FAILED.
      */
-    public function getResolveEntries( string $url ): array
+    public function getResolveEntries( string $url, array $allowed = [] ): array
     {
         $parts  = parse_url( $url );
         $scheme = strtolower( (string) ( $parts['scheme'] ?? '' ) );
@@ -53,9 +83,11 @@ class ImageUrlGuard
             throw new \DomainException( 'URL not allowed', self::NOT_ALLOWED );
         }
 
+        $allow = $this->parseAllowList( $allowed );
+
         $literal = trim( $host, '[]' );
         if ( filter_var( $literal, FILTER_VALIDATE_IP ) ) {
-            if ( ! $this->isPublicIp( $literal ) ) {
+            if ( ! $this->isAllowedIp( $literal, false, $allow ) ) {
                 throw new \DomainException( 'URL not allowed', self::NOT_ALLOWED );
             }
             return [];
@@ -66,13 +98,19 @@ class ImageUrlGuard
             throw new \DomainException( 'URL not allowed', self::NOT_ALLOWED );
         }
 
+        $hostAllowed = in_array( self::normalizeHost( $host ), $allow['hosts'], true );
+
         $ips = $this->lookup( $host );
+        if ( ! $ips && $hostAllowed ) {
+            // Allowed internal names may only exist in /etc/hosts (Docker extra_hosts, Kubernetes hostAliases).
+            $ips = $this->lookupSystem( $host );
+        }
         if ( ! $ips ) {
             throw new \DomainException( 'Could not resolve host', self::DNS_FAILED );
         }
 
         foreach ( $ips as $ip ) {
-            if ( ! $this->isPublicIp( $ip ) ) {
+            if ( ! $this->isAllowedIp( $ip, $hostAllowed, $allow ) ) {
                 throw new \DomainException( 'URL not allowed', self::NOT_ALLOWED );
             }
         }
@@ -91,20 +129,19 @@ class ImageUrlGuard
 
     public function isPublicIp( string $ip ): bool
     {
-        $flags = defined( 'FILTER_FLAG_GLOBAL_RANGE' )
-            ? FILTER_FLAG_GLOBAL_RANGE
-            : FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE;
-
         $binary = @inet_pton( $ip );
         if ( false === $binary ) {
             return false;
         }
 
-        foreach ( self::EMBEDDED_IPV4 as [ $range, $offset ] ) {
-            if ( $this->inRange( $binary, $range ) ) {
-                return $this->isPublicIp( (string) inet_ntop( substr( $binary, $offset, 4 ) ) );
-            }
+        $embedded = $this->getEmbeddedIpv4( $binary );
+        if ( null !== $embedded ) {
+            return $this->isPublicIp( $embedded );
         }
+
+        $flags = defined( 'FILTER_FLAG_GLOBAL_RANGE' )
+            ? FILTER_FLAG_GLOBAL_RANGE
+            : FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE;
 
         if ( ! filter_var( $ip, FILTER_VALIDATE_IP, $flags ) ) {
             return false;
@@ -116,7 +153,125 @@ class ImageUrlGuard
             }
         }
 
-        return true;
+        return ! $this->isMetadataIp( $binary );
+    }
+
+    /**
+     * @param array{hosts: string[], ips: string[], ranges: string[]} $allow
+     */
+    private function isAllowedIp( string $ip, bool $hostAllowed, array $allow ): bool
+    {
+        $binary = @inet_pton( $ip );
+        if ( false === $binary ) {
+            return false;
+        }
+
+        $candidates = [ $binary ];
+        $embedded   = $this->getEmbeddedIpv4( $binary );
+        if ( null !== $embedded ) {
+            $candidates[] = inet_pton( $embedded );
+        }
+
+        // Exact IP entries allow anything, also metadata addresses.
+        foreach ( $candidates as $candidate ) {
+            if ( in_array( $candidate, $allow['ips'], true ) ) {
+                return true;
+            }
+        }
+
+        foreach ( $candidates as $candidate ) {
+            if ( $this->isMetadataIp( $candidate ) ) {
+                return false;
+            }
+        }
+
+        if ( $hostAllowed || $this->isPublicIp( $ip ) ) {
+            return true;
+        }
+
+        foreach ( $candidates as $candidate ) {
+            foreach ( $allow['ranges'] as $range ) {
+                if ( $this->inRange( $candidate, $range ) ) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * @param string[] $entries
+     *
+     * @return array{hosts: string[], ips: string[], ranges: string[]} IPs in binary form.
+     */
+    private function parseAllowList( array $entries ): array
+    {
+        $allow = [ 'hosts' => [], 'ips' => [], 'ranges' => [] ];
+        foreach ( $entries as $entry ) {
+            $parsed = self::parseEntry( (string) $entry );
+            if ( null !== $parsed ) {
+                $allow[ $parsed[0] ][] = $parsed[1];
+            }
+        }
+        return $allow;
+    }
+
+    /**
+     * @return array{0: string, 1: string}|null ['hosts', name], ['ips', binary] or ['ranges', cidr]; null when invalid.
+     */
+    private static function parseEntry( string $entry ): ?array
+    {
+        $entry = trim( $entry );
+
+        if ( str_contains( $entry, '/' ) ) {
+            [ $ip, $bits ] = explode( '/', $entry, 2 );
+            $ip     = trim( $ip, '[]' );
+            $binary = @inet_pton( $ip );
+            $max    = false === $binary ? 0 : strlen( $binary ) * 8;
+            if ( false === $binary || ! ctype_digit( $bits ) || (int) $bits > $max ) {
+                return null;
+            }
+            return [ 'ranges', inet_ntop( $binary ) . '/' . (int) $bits ];
+        }
+
+        $ip = trim( $entry, '[]' );
+        if ( filter_var( $ip, FILTER_VALIDATE_IP ) ) {
+            return [ 'ips', inet_pton( $ip ) ];
+        }
+
+        $host = self::normalizeHost( $entry );
+        if ( preg_match( '/^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*$/', $host )
+            && ! preg_match( '/^[0-9.]+$/', $host ) ) {
+            return [ 'hosts', $host ];
+        }
+
+        return null;
+    }
+
+    private static function normalizeHost( string $host ): string
+    {
+        return rtrim( strtolower( $host ), '.' );
+    }
+
+    private function getEmbeddedIpv4( string $binary ): ?string
+    {
+        foreach ( self::EMBEDDED_IPV4 as [ $range, $offset ] ) {
+            if ( $this->inRange( $binary, $range ) ) {
+                return (string) inet_ntop( substr( $binary, $offset, 4 ) );
+            }
+        }
+        return null;
+    }
+
+    private function isMetadataIp( string $binary ): bool
+    {
+        foreach ( self::METADATA_IPS as $ip ) {
+            if ( inet_pton( $ip ) === $binary ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -129,6 +284,16 @@ class ImageUrlGuard
             $ips[] = $record['ip'] ?? $record['ipv6'] ?? null;
         }
         return array_values( array_unique( array_filter( $ips ) ) );
+    }
+
+    /**
+     * System resolver (also reads /etc/hosts), IPv4 only.
+     *
+     * @return string[]
+     */
+    protected function lookupSystem( string $host ): array
+    {
+        return array_values( array_unique( (array) @gethostbynamel( $host ) ) );
     }
 
     /**
