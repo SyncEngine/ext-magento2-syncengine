@@ -10,6 +10,18 @@ use Magento\Sales\Model\OrderFactory;
 
 class MagentoRestPayloadService
 {
+    /**
+     * Credential fields that must never leave the shop in a trigger payload.
+     */
+    private const SENSITIVE_KEYS = [
+        'password',
+        'password_hash',
+        'rp_token',
+        'rp_token_created_at',
+        'confirmation',
+        'protect_code',
+    ];
+
     public function __construct(
         private readonly ProductFactory $productFactory,
         private readonly CustomerFactory $customerFactory,
@@ -73,6 +85,9 @@ class MagentoRestPayloadService
         if (is_array($value)) {
             $normalized = [];
             foreach ($value as $key => $item) {
+                if (in_array($key, self::SENSITIVE_KEYS, true)) {
+                    continue;
+                }
                 $normalized[$key] = $this->normalizeValue($item, $depth + 1);
             }
 
