@@ -285,6 +285,19 @@ $this->dispatchLogService->getSkippedEvents(5);     // Last 5 skipped events
 
 ---
 
+## Running the tests
+
+Unit tests live in `Test/Unit` and run with the PHPUnit setup that ships with Magento (`dev/tests/unit`). From the Magento root, with the module in `app/code/SyncEngine/Connector`:
+
+```bash
+cd dev/tests/unit
+../../../vendor/bin/phpunit ../../../app/code/SyncEngine/Connector/Test/Unit
+```
+
+Running from `dev/tests/unit` avoids a warning about the Allure config path.
+
+---
+
 ## Troubleshooting
 
 ### Extension not triggering automations
