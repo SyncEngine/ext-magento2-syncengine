@@ -48,6 +48,10 @@ use SyncEngine\Connector\Helper\Data;
 
 class MediaGalleryProcessorPlugin extends MediaGalleryProcessor
 {
+    private const URL_TIMEOUT = 30;
+    private const URL_CONNECT_TIMEOUT = 5;
+    private const URL_MAX_BYTES = 20 * 1024 * 1024;
+
     private Data $syncengineData;
     private ObjectManager $objectManager;
     private ConfigInterface $mediaConfig;
@@ -116,16 +120,37 @@ class MediaGalleryProcessorPlugin extends MediaGalleryProcessor
             return null;
         }
 
+        $resolve = $this->getPublicUrlResolve( (string) $url );
+        if ( null === $resolve ) {
+            throw new InputException( __( 'SyncEngine: URL not allowed: ' . $url ) );
+        }
+
         /** @var Curl $curl */
         $curl = $this->objectManager->create(Curl::class);
-        $curl->get( $url );
+        $curl->setTimeout( self::URL_TIMEOUT );
+        $curl->setOption( CURLOPT_CONNECTTIMEOUT, self::URL_CONNECT_TIMEOUT );
+        $curl->setOption( CURLOPT_FOLLOWLOCATION, false );
+        $curl->setOption( CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS );
+        // Connect to the checked IP only, so DNS cannot point the request elsewhere afterwards.
+        $curl->setOption( CURLOPT_RESOLVE, [ $resolve ] );
+        $curl->setOption( CURLOPT_MAXFILESIZE, self::URL_MAX_BYTES );
+        $curl->setOption( CURLOPT_NOPROGRESS, false );
+        $curl->setOption( CURLOPT_XFERINFOFUNCTION, static function ( $ch, $total, $downloaded ) {
+            return $downloaded > self::URL_MAX_BYTES ? 1 : 0;
+        } );
+
+        try {
+            $curl->get( $url );
+        } catch ( \Exception $e ) {
+            throw new InputException( __( 'SyncEngine: Could not fetch URL: ' . $url ) );
+        }
 
         if ( 400 <= (int) $curl->getStatus() ) {
             throw new InputException( __( 'SyncEngine: URL not found: STATUS:' . $curl->getStatus() . ' | URL: ' . $url ) );
         }
 
         $headers  = $curl->getHeaders();
-        $mimeType = $headers['Content-Type'] ?? $headers['content-type'] ?? $headers['Content_Type'] ?? $headers['content_type'];
+        $mimeType = (string) ( $headers['Content-Type'] ?? $headers['content-type'] ?? $headers['Content_Type'] ?? $headers['content_type'] ?? '' );
 
         if ( ! str_starts_with( $mimeType, 'image/' ) ) {
             throw new InputException( __( 'SyncEngine: URL not a file: ' . $url ) );
@@ -135,6 +160,53 @@ class MediaGalleryProcessorPlugin extends MediaGalleryProcessor
         $image = base64_encode( $curl->getBody() );
 
         return $this->_createImageContent()->setType( $mimeType )->setName( $name )->setBase64EncodedData( $image );
+    }
+
+    /**
+     * Returns a CURLOPT_RESOLVE entry (host:port:ip) when the URL is http(s) and its host only resolves
+     * to public IP addresses, or null otherwise (loopback, private, link-local and reserved ranges).
+     */
+    private function getPublicUrlResolve( string $url ): ?string
+    {
+        $parts  = parse_url( $url );
+        $scheme = strtolower( (string) ( $parts['scheme'] ?? '' ) );
+        $host   = (string) ( $parts['host'] ?? '' );
+
+        if ( ! in_array( $scheme, [ 'http', 'https' ], true ) || '' === $host || isset( $parts['user'] ) ) {
+            return null;
+        }
+
+        $host = trim( $host, '[]' );
+        $port = (int) ( $parts['port'] ?? ( 'https' === $scheme ? 443 : 80 ) );
+
+        if ( filter_var( $host, FILTER_VALIDATE_IP ) ) {
+            $ips = [ $host ];
+        } else {
+            $ips = [];
+            foreach ( (array) @dns_get_record( $host, DNS_A | DNS_AAAA ) as $record ) {
+                $ips[] = $record['ip'] ?? $record['ipv6'] ?? null;
+            }
+            $ips = array_values( array_filter( $ips ) );
+        }
+
+        if ( ! $ips ) {
+            return null;
+        }
+
+        $flags = defined( 'FILTER_FLAG_GLOBAL_RANGE' )
+            ? FILTER_FLAG_GLOBAL_RANGE
+            : FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE;
+
+        foreach ( $ips as $ip ) {
+            if ( ! filter_var( $ip, FILTER_VALIDATE_IP, $flags ) ) {
+                return null;
+            }
+        }
+
+        // Prefer IPv4, not every server has IPv6 connectivity.
+        usort( $ips, static fn ( $a, $b ) => str_contains( $a, ':' ) <=> str_contains( $b, ':' ) );
+        $ip = str_contains( $ips[0], ':' ) ? '[' . $ips[0] . ']' : $ips[0];
+        return $host . ':' . $port . ':' . $ip;
     }
 
     /**
@@ -148,28 +220,24 @@ class MediaGalleryProcessorPlugin extends MediaGalleryProcessor
             return null;
         }
 
-        $base = $this->syncengineData->getMediaGalleryApiBasePath();
-        $base = rtrim( $base, '/' ) . '/';
+        // Only files inside the configured import directory (symlinks and ../ resolved).
+        $base = realpath( $this->syncengineData->getMediaGalleryApiBasePath() );
+        $file = $base ? realpath( $base . '/' . ltrim( (string) $path, '/' ) ) : false;
 
-        $file = $base . ltrim( $path, '/' );
-        $fs = $this->objectManager->get( Filesystem\DriverInterface::class );
-
-        if ( ! $fs->isFile( $file ) ) {
-            throw new InputException( __( 'SyncEngine: File does not exist: ' . $file ) );
+        if ( ! $file || ! str_starts_with( $file, $base . DIRECTORY_SEPARATOR ) || ! is_file( $file ) ) {
+            throw new InputException( __( 'SyncEngine: File does not exist: ' . $path ) );
         }
 
-        $message = '';
-        try {
-            $name     = $this->parseFilename( $file );
-            $image    = base64_encode( $fs->fileGetContents( $file ) );
-            $mimeType = mime_content_type( $file );
-        } catch ( InputException $e ) {
-            $message = $e->getMessage();
-            $image = null;
+        $mimeType = (string) mime_content_type( $file );
+        if ( ! str_starts_with( $mimeType, 'image/' ) ) {
+            throw new InputException( __( 'SyncEngine: File not an image: ' . $path ) );
         }
+
+        $name  = $this->parseFilename( $file );
+        $image = base64_encode( (string) file_get_contents( $file ) );
 
         if ( empty( $image ) ) {
-            throw new InputException( __( 'SyncEngine: Could not parse file: ' . $file . ' | Message:' . $message ) );
+            throw new InputException( __( 'SyncEngine: Could not parse file: ' . $path ) );
         }
 
         return $this->_createImageContent()->setType( $mimeType )->setName( $name )->setBase64EncodedData( $image );
